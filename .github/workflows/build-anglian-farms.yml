@@ -1,0 +1,485 @@
+name: Build Anglian farms KMZ
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install geospatial dependencies
+        run: python -m pip install --upgrade requests lxml pyproj shapely osmium
+      - name: Build KMZ
+        shell: bash
+        run: |
+          cat > /tmp/build_anglian_farms.py <<'PY'
+          from __future__ import annotations
+          
+          import csv
+          import html
+          import io
+          import json
+          import math
+          import os
+          import re
+          import sys
+          import time
+          import zipfile
+          from collections import defaultdict
+          from pathlib import Path
+          from typing import Any
+          
+          import requests
+          from lxml import etree
+          from pyproj import Transformer
+          from shapely.geometry import MultiPolygon, Point, Polygon, shape
+          from shapely.ops import transform as shp_transform
+          from shapely.strtree import STRtree
+          
+          OUTDIR = Path('output')
+          OUTDIR.mkdir(exist_ok=True)
+          WORK = Path('/tmp/anglian_farms')
+          WORK.mkdir(exist_ok=True)
+          
+          RBD_URLS = [
+              'https://environment.data.gov.uk/geoservices/datasets/779ada21-d465-11e4-8a4f-f0def148f590/ogc/features/v1/collections/WFD_River_Basin_Districts_Cycle_1/items?f=application%2Fgeo%2Bjson&limit=50',
+              'https://environment.data.gov.uk/geoservices/datasets/779ada21-d465-11e4-8a4f-f0def148f590/ogc/features/v1/collections/WFD_River_Basin_Districts_Cycle_1/items?f=json&limit=50',
+          ]
+          OS_NAMES_URL = 'https://api.os.uk/downloads/v1/products/OpenNames/downloads?area=GB&format=CSV&redirect'
+          GEOFABRIK_BASE = 'https://download.geofabrik.de/europe/united-kingdom/england'
+          COUNTIES = [
+              'bedfordshire', 'buckinghamshire', 'cambridgeshire', 'essex',
+              'greater-london', 'hertfordshire', 'leicestershire', 'lincolnshire',
+              'norfolk', 'northamptonshire', 'nottinghamshire', 'rutland', 'suffolk',
+          ]
+          
+          SESSION = requests.Session()
+          SESSION.headers.update({'User-Agent': 'AnglianFarmMapBuilder/1.0 (public-data research)'})
+          
+          
+          def get_json(url: str, timeout: int = 180) -> dict[str, Any]:
+              r = SESSION.get(url, timeout=timeout)
+              r.raise_for_status()
+              return r.json()
+          
+          
+          def load_boundary():
+              last = None
+              for url in RBD_URLS:
+                  try:
+                      data = get_json(url)
+                      feats = data.get('features', [])
+                      for feat in feats:
+                          props = feat.get('properties') or {}
+                          name = str(props.get('rbd_name') or props.get('RBD_NAME') or '')
+                          rid = str(props.get('rbd_id') or props.get('RBD_ID') or '')
+                          if name.casefold() == 'anglian' or rid in {'5', '5.0', '5.00000000'}:
+                              geom = shape(feat['geometry'])
+                              # OGC API should return CRS84; handle BNG defensively.
+                              if max(map(abs, geom.bounds)) > 180:
+                                  tx = Transformer.from_crs(27700, 4326, always_xy=True)
+                                  geom = shp_transform(tx.transform, geom)
+                              if not geom.is_valid:
+                                  geom = geom.buffer(0)
+                              print('Boundary loaded:', geom.geom_type, geom.bounds, flush=True)
+                              return geom
+                  except Exception as exc:
+                      last = exc
+                      print('Boundary source failed:', url, repr(exc), flush=True)
+              # Conservative fallback outline only if the official service is unavailable.
+              coords = [
+                  (-0.56, 53.66), (0.12, 53.70), (0.46, 53.45), (0.44, 53.05),
+                  (0.76, 52.82), (1.35, 52.76), (1.78, 52.55), (1.82, 52.12),
+                  (1.42, 51.78), (1.02, 51.53), (0.55, 51.48), (0.12, 51.57),
+                  (-0.36, 51.76), (-0.68, 52.05), (-0.73, 52.55), (-0.56, 53.05),
+                  (-0.56, 53.66),
+              ]
+              print('WARNING: official boundary unavailable; using fallback outline:', repr(last), flush=True)
+              return Polygon(coords)
+          
+          
+          def download(url: str, path: Path, timeout: int = 900) -> Path:
+              if path.exists() and path.stat().st_size > 1024:
+                  print('Using cached', path, path.stat().st_size, flush=True)
+                  return path
+              print('Downloading', url, '->', path, flush=True)
+              with SESSION.get(url, stream=True, timeout=(30, timeout), allow_redirects=True) as r:
+                  r.raise_for_status()
+                  with path.open('wb') as f:
+                      for chunk in r.iter_content(1 << 20):
+                          if chunk:
+                              f.write(chunk)
+              print('Downloaded', path, path.stat().st_size, flush=True)
+              return path
+          
+          
+          def parse_os_open_names(boundary) -> list[dict[str, Any]]:
+              zpath = download(OS_NAMES_URL, WORK / 'opennames.zip', 1200)
+              tx = Transformer.from_crs(27700, 4326, always_xy=True)
+              rows: list[dict[str, Any]] = []
+              seen = set()
+              csv_count = 0
+              with zipfile.ZipFile(zpath) as zf:
+                  members = [n for n in zf.namelist() if n.lower().endswith('.csv') and '/data/' in ('/' + n.lower())]
+                  if not members:
+                      members = [n for n in zf.namelist() if n.lower().endswith('.csv') and 'header' not in n.lower()]
+                  print('OS Open Names CSV members:', len(members), flush=True)
+                  for idx, member in enumerate(members, 1):
+                      csv_count += 1
+                      with zf.open(member) as raw:
+                          text = io.TextIOWrapper(raw, encoding='utf-8-sig', errors='replace', newline='')
+                          reader = csv.reader(text)
+                          for row in reader:
+                              if len(row) < 10:
+                                  continue
+                              local_type = row[7].strip()
+                              # Farms are explicitly classified as local type Farm in OS Open Names.
+                              if local_type.casefold() != 'farm':
+                                  continue
+                              try:
+                                  x, y = float(row[8]), float(row[9])
+                                  lon, lat = tx.transform(x, y)
+                              except Exception:
+                                  continue
+                              pt = Point(lon, lat)
+                              if not boundary.covers(pt):
+                                  continue
+                              oid = row[0].strip()
+                              if oid in seen:
+                                  continue
+                              seen.add(oid)
+                              name = row[2].strip() or row[4].strip() or 'Named farm'
+                              rows.append({
+                                  'name': name,
+                                  'lon': lon,
+                                  'lat': lat,
+                                  'source': 'OS Open Names',
+                                  'source_id': oid,
+                                  'kind': 'Named farm',
+                                  'confidence': 'High',
+                                  'county': row[23].strip() if len(row) > 23 else '',
+                                  'district': row[20].strip() if len(row) > 20 else '',
+                                  'region': row[26].strip() if len(row) > 26 else '',
+                                  'tags': {'local_type': local_type},
+                              })
+                      if idx % 25 == 0:
+                          print(f'  OS Open Names {idx}/{len(members)}; farms retained {len(rows):,}', flush=True)
+              print('OS Open Names farms retained:', len(rows), 'from', csv_count, 'CSVs', flush=True)
+              return rows
+          
+          
+          def norm_name(s: str) -> str:
+              return re.sub(r'[^a-z0-9]+', '', s.casefold())
+          
+          
+          def parse_osm(boundary) -> list[dict[str, Any]]:
+              import osmium
+          
+              records: dict[tuple[str, int], dict[str, Any]] = {}
+          
+              class Handler(osmium.SimpleHandler):
+                  def __init__(self, county: str):
+                      super().__init__()
+                      self.county = county
+          
+                  def _add(self, objtype: str, oid: int, tags, lon: float, lat: float):
+                      if not (-2.0 <= lon <= 2.5 and 50.8 <= lat <= 54.2):
+                          return
+                      pt = Point(lon, lat)
+                      if not boundary.covers(pt):
+                          return
+                      t = {str(k): str(v) for k, v in tags}
+                      place_farm = t.get('place') == 'farm'
+                      farmyard = t.get('landuse') == 'farmyard'
+                      if not (place_farm or farmyard):
+                          return
+                      name = (t.get('name') or t.get('farm:name') or t.get('addr:housename') or '').strip()
+                      kind = 'Named farm' if name else 'Mapped farmyard'
+                      key = (objtype, int(oid))
+                      records[key] = {
+                          'name': name or 'Mapped farmyard',
+                          'lon': lon,
+                          'lat': lat,
+                          'source': 'OpenStreetMap',
+                          'source_id': f'{objtype}/{oid}',
+                          'kind': kind,
+                          'confidence': 'High' if name and place_farm else ('Medium' if farmyard else 'Medium'),
+                          'county': self.county.replace('-', ' ').title(),
+                          'district': '',
+                          'region': '',
+                          'tags': {k: v for k, v in t.items() if k in {
+                              'name', 'place', 'landuse', 'farmyard', 'produce', 'operator',
+                              'addr:housename', 'addr:street', 'addr:postcode', 'website'
+                          }},
+                      }
+          
+                  def node(self, n):
+                      try:
+                          self._add('node', n.id, n.tags, n.location.lon, n.location.lat)
+                      except Exception:
+                          pass
+          
+                  def way(self, w):
+                      t = w.tags
+                      if t.get('place') != 'farm' and t.get('landuse') != 'farmyard':
+                          return
+                      coords = []
+                      for nd in w.nodes:
+                          try:
+                              if nd.location.valid():
+                                  coords.append((nd.location.lon, nd.location.lat))
+                          except Exception:
+                              continue
+                      if not coords:
+                          return
+                      try:
+                          geom = Polygon(coords) if len(coords) >= 3 else None
+                          if geom is not None and geom.is_valid and not geom.is_empty:
+                              p = geom.representative_point()
+                              lon, lat = p.x, p.y
+                          else:
+                              lon = sum(x for x, _ in coords) / len(coords)
+                              lat = sum(y for _, y in coords) / len(coords)
+                          self._add('way', w.id, t, lon, lat)
+                      except Exception:
+                          pass
+          
+              for i, county in enumerate(COUNTIES, 1):
+                  url = f'{GEOFABRIK_BASE}/{county}-latest.osm.pbf'
+                  path = WORK / f'{county}.osm.pbf'
+                  try:
+                      download(url, path, 1800)
+                      h = Handler(county)
+                      h.apply_file(str(path), locations=True, idx='flex_mem')
+                      print(f'  OSM {i}/{len(COUNTIES)} {county}: total retained {len(records):,}', flush=True)
+                      # Reclaim runner disk as soon as a county is parsed.
+                      path.unlink(missing_ok=True)
+                  except Exception as exc:
+                      print('WARNING: OSM county failed', county, repr(exc), flush=True)
+              return list(records.values())
+          
+          
+          def deduplicate(os_named, osm_records):
+              # Exact source IDs are already deduplicated. Merge spatial duplicates from OS and OSM.
+              named = list(os_named)
+              base_points = [Point(r['lon'], r['lat']) for r in named]
+              tree = STRtree(base_points) if base_points else None
+          
+              def near_existing(rec, radius_deg=0.0014):  # ~100-155 m in this latitude band
+                  if tree is None:
+                      return False
+                  p = Point(rec['lon'], rec['lat'])
+                  idxs = tree.query(p.buffer(radius_deg))
+                  rn = norm_name(rec['name'])
+                  for idx in idxs:
+                      other = named[int(idx)]
+                      d = p.distance(base_points[int(idx)])
+                      if d <= radius_deg:
+                          on = norm_name(other['name'])
+                          if not rn or not on or rn == on or rn in on or on in rn:
+                              return True
+                  return False
+          
+              unnamed = []
+              for rec in osm_records:
+                  if rec['kind'] == 'Named farm':
+                      if not near_existing(rec):
+                          named.append(rec)
+                          # tree is not rebuilt; OSM-to-OSM duplication is rare because IDs are unique.
+                  else:
+                      if not near_existing(rec, 0.0009):
+                          unnamed.append(rec)
+              return named, unnamed
+          
+          
+          def kml_color(aabbggrr: str) -> str:
+              return aabbggrr
+          
+          
+          def add_text(el, tag, value, ns):
+              child = etree.SubElement(el, f'{{{ns}}}{tag}')
+              child.text = str(value)
+              return child
+          
+          
+          def geometry_to_kml(parent, geom, ns):
+              if geom.geom_type == 'Polygon':
+                  polys = [geom]
+              elif geom.geom_type == 'MultiPolygon':
+                  polys = list(geom.geoms)
+              else:
+                  polys = [g for g in getattr(geom, 'geoms', []) if g.geom_type == 'Polygon']
+              multi = etree.SubElement(parent, f'{{{ns}}}MultiGeometry')
+              for poly in polys:
+                  pel = etree.SubElement(multi, f'{{{ns}}}Polygon')
+                  add_text(pel, 'tessellate', '1', ns)
+                  outer = etree.SubElement(pel, f'{{{ns}}}outerBoundaryIs')
+                  ring = etree.SubElement(outer, f'{{{ns}}}LinearRing')
+                  coords = ' '.join(f'{x:.7f},{y:.7f},0' for x, y in poly.exterior.coords)
+                  add_text(ring, 'coordinates', coords, ns)
+                  for interior in poly.interiors:
+                      inner = etree.SubElement(pel, f'{{{ns}}}innerBoundaryIs')
+                      iring = etree.SubElement(inner, f'{{{ns}}}LinearRing')
+                      icoords = ' '.join(f'{x:.7f},{y:.7f},0' for x, y in interior.coords)
+                      add_text(iring, 'coordinates', icoords, ns)
+          
+          
+          def build_kmz(boundary, named, unnamed):
+              ns = 'http://www.opengis.net/kml/2.2'
+              nsmap = {None: ns}
+              root = etree.Element(f'{{{ns}}}kml', nsmap=nsmap)
+              doc = etree.SubElement(root, f'{{{ns}}}Document')
+              add_text(doc, 'name', 'Anglian Farm Sites — public-data inventory', ns)
+              desc = (
+                  '<![CDATA['
+                  '<h2>Anglian Farm Sites</h2>'
+                  '<p>A first-pass inventory of named farms and mapped farmyards inside the Environment Agency Anglian River Basin District.</p>'
+                  '<p><b>Important:</b> this is not an official register of agricultural holdings. Public mapping can be incomplete, duplicated, or outdated.</p>'
+                  '<p>Sources: OS Open Names (Open Government Licence); OpenStreetMap contributors (ODbL); Environment Agency river-basin boundary (Open Government Licence). Built 2026-07-14.</p>'
+                  f'<p>Named farms: {len(named):,}. Unnamed mapped farmyards: {len(unnamed):,}.</p>'
+                  ']]>'
+              )
+              d = add_text(doc, 'description', '', ns)
+              d.text = etree.CDATA(desc[9:-3])
+          
+              styles = {
+                  'named': ('ff2ca02c', '1.0'),
+                  'yard': ('ff00bfff', '0.8'),
+                  'boundary': ('ffff5500', '1.0'),
+              }
+              for sid, (color, scale) in styles.items():
+                  st = etree.SubElement(doc, f'{{{ns}}}Style', id=sid)
+                  if sid == 'boundary':
+                      ls = etree.SubElement(st, f'{{{ns}}}LineStyle')
+                      add_text(ls, 'color', color, ns)
+                      add_text(ls, 'width', '3', ns)
+                      ps = etree.SubElement(st, f'{{{ns}}}PolyStyle')
+                      add_text(ps, 'color', '1a0055ff', ns)
+                  else:
+                      iconstyle = etree.SubElement(st, f'{{{ns}}}IconStyle')
+                      add_text(iconstyle, 'color', color, ns)
+                      add_text(iconstyle, 'scale', scale, ns)
+                      icon = etree.SubElement(iconstyle, f'{{{ns}}}Icon')
+                      href = 'http://maps.google.com/mapfiles/kml/shapes/farms.png' if sid == 'named' else 'http://maps.google.com/mapfiles/kml/shapes/placemark_circle.png'
+                      add_text(icon, 'href', href, ns)
+                      label = etree.SubElement(st, f'{{{ns}}}LabelStyle')
+                      add_text(label, 'scale', '0.75' if sid == 'named' else '0', ns)
+          
+              bf = etree.SubElement(doc, f'{{{ns}}}Folder')
+              add_text(bf, 'name', 'Anglian River Basin District boundary', ns)
+              bpm = etree.SubElement(bf, f'{{{ns}}}Placemark')
+              add_text(bpm, 'name', 'Anglian River Basin District', ns)
+              add_text(bpm, 'styleUrl', '#boundary', ns)
+              bd = add_text(bpm, 'description', '', ns)
+              bd.text = etree.CDATA('<p>Environment Agency Water Framework Directive river basin district boundary. Used to clip all farm records.</p>')
+              geometry_to_kml(bpm, boundary.simplify(0.00015, preserve_topology=True), ns)
+          
+              def folder_records(title, recs, style):
+                  folder = etree.SubElement(doc, f'{{{ns}}}Folder')
+                  add_text(folder, 'name', f'{title} ({len(recs):,})', ns)
+                  add_text(folder, 'open', '0', ns)
+                  for rec in sorted(recs, key=lambda r: (r['name'].casefold(), r['lat'], r['lon'])):
+                      pm = etree.SubElement(folder, f'{{{ns}}}Placemark')
+                      add_text(pm, 'name', rec['name'], ns)
+                      add_text(pm, 'styleUrl', f'#{style}', ns)
+                      tags = rec.get('tags') or {}
+                      lines = [
+                          f"<p><b>Type:</b> {html.escape(rec['kind'])}</p>",
+                          f"<p><b>Source:</b> {html.escape(rec['source'])}</p>",
+                          f"<p><b>Source ID:</b> {html.escape(str(rec['source_id']))}</p>",
+                          f"<p><b>Confidence:</b> {html.escape(rec['confidence'])}</p>",
+                      ]
+                      if rec.get('county'):
+                          lines.append(f"<p><b>County/unitary area:</b> {html.escape(rec['county'])}</p>")
+                      if rec.get('district'):
+                          lines.append(f"<p><b>District:</b> {html.escape(rec['district'])}</p>")
+                      if tags:
+                          lines.append('<p><b>Mapped attributes:</b><br>' + '<br>'.join(
+                              f'{html.escape(str(k))}: {html.escape(str(v))}' for k, v in sorted(tags.items())
+                          ) + '</p>')
+                      lines.append(f"<p><b>Coordinates:</b> {rec['lat']:.6f}, {rec['lon']:.6f}</p>")
+                      de = add_text(pm, 'description', '', ns)
+                      de.text = etree.CDATA(''.join(lines))
+                      ext = etree.SubElement(pm, f'{{{ns}}}ExtendedData')
+                      for key in ['source', 'source_id', 'kind', 'confidence', 'county', 'district']:
+                          data = etree.SubElement(ext, f'{{{ns}}}Data', name=key)
+                          add_text(data, 'value', rec.get(key, ''), ns)
+                      point = etree.SubElement(pm, f'{{{ns}}}Point')
+                      add_text(point, 'coordinates', f"{rec['lon']:.7f},{rec['lat']:.7f},0", ns)
+                  return folder
+          
+              folder_records('Named farms', named, 'named')
+              folder_records('Unnamed mapped farmyards', unnamed, 'yard')
+          
+              kml_path = OUTDIR / 'Anglian_Farm_Sites_2026.kml'
+              xml = etree.tostring(root, xml_declaration=True, encoding='UTF-8', pretty_print=False)
+              kml_path.write_bytes(xml)
+          
+              readme = OUTDIR / 'README.txt'
+              readme.write_text(
+                  'Anglian Farm Sites 2026\n'
+                  '========================\n\n'
+                  f'Named farm points: {len(named):,}\n'
+                  f'Unnamed mapped farmyard points: {len(unnamed):,}\n\n'
+                  'Boundary: Environment Agency Anglian River Basin District.\n'
+                  'Farm sources: OS Open Names and OpenStreetMap.\n\n'
+                  'This is a public-data inventory, not an official or complete register of agricultural holdings.\n'
+                  'OS Open Names and Environment Agency data are used under the Open Government Licence.\n'
+                  'OpenStreetMap data © OpenStreetMap contributors, licensed under the ODbL.\n'
+                  'Built 14 July 2026.\n',
+                  encoding='utf-8'
+              )
+              summary = {
+                  'named_farms': len(named),
+                  'unnamed_farmyards': len(unnamed),
+                  'total_points': len(named) + len(unnamed),
+                  'boundary_bounds': list(boundary.bounds),
+              }
+              (OUTDIR / 'summary.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
+              kmz_path = OUTDIR / 'Anglian_Farm_Sites_2026.kmz'
+              with zipfile.ZipFile(kmz_path, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+                  zf.write(kml_path, 'doc.kml')
+                  zf.write(readme, 'README.txt')
+                  zf.write(OUTDIR / 'summary.json', 'summary.json')
+              print('Created', kmz_path, kmz_path.stat().st_size, summary, flush=True)
+          
+          
+          def main():
+              boundary = load_boundary()
+              os_named = []
+              try:
+                  os_named = parse_os_open_names(boundary)
+              except Exception as exc:
+                  print('WARNING: OS Open Names processing failed:', repr(exc), flush=True)
+              osm_records = parse_osm(boundary)
+              if not os_named and not osm_records:
+                  raise RuntimeError('No farm records could be loaded from either source.')
+              named, unnamed = deduplicate(os_named, osm_records)
+              print('Final counts named', len(named), 'unnamed', len(unnamed), flush=True)
+              build_kmz(boundary, named, unnamed)
+          
+          
+          if __name__ == '__main__':
+              main()
+          PY
+          python /tmp/build_anglian_farms.py
+      - name: Upload KMZ
+        uses: actions/upload-artifact@v4
+        with:
+          name: anglian-farm-sites-kmz
+          path: |
+            output/Anglian_Farm_Sites_2026.kmz
+            output/Anglian_Farm_Sites_2026.kml
+            output/README.txt
+            output/summary.json
+          if-no-files-found: error
+          retention-days: 1
